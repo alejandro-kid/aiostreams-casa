@@ -1,0 +1,14 @@
+# Si la Pi se apagó a mitad de una actualización, al arrancar se deshace.
+[Unit]
+Description=AIOStreams de casa: deshacer una actualización que se quedó a medias
+After=docker.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/opt/aiostreams/casa/pending
+
+[Service]
+Type=oneshot
+ExecStart=/opt/aiostreams/casa-update.sh recover
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

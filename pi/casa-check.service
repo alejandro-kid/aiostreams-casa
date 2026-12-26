@@ -1,0 +1,8 @@
+[Unit]
+Description=AIOStreams de casa: mirar si hay versión nueva (no instala nada)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/aiostreams/casa-update.sh check

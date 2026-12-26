@@ -1,0 +1,183 @@
+name: build
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Etiqueta estable a construir (vacío: la última, si lleva 72 h publicada)'
+        required: false
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'scripts/**'
+      - 'Dockerfile'
+
+permissions: {}
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  IMAGE_REPO: ghcr.io/${{ github.repository }}
+
+jobs:
+  # Aquí se ejecuta código del proyecto original y de casa: sin permisos de escritura.
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      ready: ${{ steps.prepare.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Una ejecución que esperó en cola debe ver el versions.log actual, no el de cuando se lanzó.
+          ref: ${{ github.ref == 'refs/heads/main' && 'main' || github.ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - run: corepack enable
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Combinar, compilar, probar
+        id: prepare
+        timeout-minutes: 45
+        env:
+          STABLE_TAG: ${{ inputs.tag }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          # Un commit cuyo mensaje lleva «[build vX.Y.Z]» fuerza esa etiqueta sin esperar las 72 h.
+          if [ -z "$STABLE_TAG" ] && [[ "$COMMIT_MESSAGE" =~ \[build\ (v[0-9]+\.[0-9]+\.[0-9]+)\] ]]; then
+            export STABLE_TAG=${BASH_REMATCH[1]}
+          fi
+          scripts/run.sh prepare 2>&1 | tee build.log
+
+      - name: Empaquetar lo compilado
+        if: steps.prepare.outputs.ready == 'true'
+        run: tar -C work -czf casa-dist.tgz vars tree/packages/core/dist tree/packages/server/dist tree/packages/frontend/dist tree/packages/web/dist
+
+      - uses: actions/upload-artifact@v4
+        if: steps.prepare.outputs.ready == 'true'
+        with:
+          name: casa-dist
+          path: casa-dist.tgz
+          retention-days: 3
+
+      - name: Guardar el diagnóstico
+        if: failure() || cancelled()
+        run: |
+          mkdir -p diag
+          cp work/stage work/vars work/tree.conflicts diag/ 2>/dev/null || true
+          tail -n 60 build.log 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | tail -c 50000 >diag/log || true
+
+      - uses: actions/upload-artifact@v4
+        if: failure() || cancelled()
+        with:
+          name: diag
+          path: diag
+          retention-days: 3
+
+  # Checkout limpio: de lo anterior solo entran los `dist` compilados.
+  publish:
+    needs: build
+    if: needs.build.outputs.ready == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: casa-dist
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Publicar la imagen
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p work && tar -C work -xzf casa-dist.tgz && rm casa-dist.tgz
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          scripts/run.sh publish
+
+      - name: Apuntar la versión y avisar
+        if: steps.publish.outputs.published == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          line=$(tail -n 1 versions.log)
+          tag=$(cut -d' ' -f2 <<<"$line")
+          image=$(cut -d' ' -f4 <<<"$line")
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add versions.log
+          git commit -m "Publica $tag (casa $(cut -d' ' -f3 <<<"$line"))"
+          git pull --rebase origin main
+          git push origin HEAD:main
+          {
+            echo "Imagen probada y publicada: \`$image\`"
+            echo
+            echo "En la Pi: \`sudo systemctl start casa-apply.service\` (corte de unos 10-15 minutos)."
+          } >body.md
+          gh issue create --repo "${{ github.repository }}" --title "$tag lista para instalar" --body-file body.md
+
+  report:
+    needs: [build, publish]
+    if: always() && (needs.build.result == 'failure' || needs.build.result == 'cancelled' || needs.publish.result == 'failure' || needs.publish.result == 'cancelled')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: diag
+          path: diag
+
+      - name: Abrir una incidencia
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          stage=$(cat diag/stage 2>/dev/null || echo "publicar o preparar el flujo")
+          tag=$(sed -n 's/^TAG=//p' diag/vars 2>/dev/null || true)
+          title="Fallo al construir ${tag:-(sin versión)}: $stage"
+          if [ -n "$(gh issue list --repo "${{ github.repository }}" --state open --search "in:title \"$title\"" --json number --jq '.[].number')" ]; then
+            echo "Ya hay una incidencia abierta con ese título."
+            exit 0
+          fi
+          {
+            echo "Etapa: **$stage**. Ejecución: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo
+            if [ -s diag/tree.conflicts ]; then
+              echo "Ficheros en conflicto (hay que combinar la etiqueta a mano en la rama \`casa\` del fork):"
+              echo
+              sed 's/^/- `/; s/$/`/' diag/tree.conflicts
+              echo
+            fi
+            if [ -s diag/log ]; then
+              echo "Final del registro:"
+              echo
+              echo '```'
+              cat diag/log
+              echo '```'
+            fi
+          } >body.md
+          gh issue create --repo "${{ github.repository }}" --title "$title" --body-file body.md

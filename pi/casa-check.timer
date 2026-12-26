@@ -1,0 +1,10 @@
+[Unit]
+Description=AIOStreams de casa: comprobación diaria
+
+[Timer]
+OnCalendar=*-*-* 09:30:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

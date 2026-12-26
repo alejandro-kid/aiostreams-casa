@@ -1,0 +1,13 @@
+[Unit]
+Description=AIOStreams de casa: instalar la versión nueva si la hay
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/aiostreams/casa-update.sh apply
+# Los plazos los lleva el propio script; si systemd lo corta, que le dé tiempo a deshacer.
+TimeoutStartSec=infinity
+TimeoutStopSec=45min
+# Si al script lo matan sin poder reaccionar, la operación se deshace en el acto y no en el próximo arranque.
+ExecStopPost=/opt/aiostreams/casa-update.sh recover

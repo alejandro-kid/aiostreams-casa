@@ -1,0 +1,11 @@
+# Fase 2: instalación automática de madrugada. NO se activa al instalar; solo por decisión expresa:
+#   sudo systemctl enable --now casa-apply.timer
+[Unit]
+Description=AIOStreams de casa: instalación automática de madrugada
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target
